@@ -3,37 +3,46 @@ From: Dhruv Kotian <92019916+dhruvkotian@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 00:05:00 +0530
 Subject: [PATCH] mmc: host: add ESP32-S3 native SDMMC host driver
 
+
 Add a polled PIO host driver for the ESP32-S3 SDHOST controller. The
 controller is a Synopsys DesignWare MSHC with Espressif-specific clocking
 and a GPIO-matrix-only pin mux.
 
 The driver enables the SDHOST peripheral clock and reset, programs the
-two-stage card clock and timeouts, sets the OCR mask, handles short and
-long responses, accepts block sizes up to 512 bytes, and transfers data
-through the FIFO in PIO mode. Multi-block requests use open-ended
-transfers followed by an explicit CMD12 stop.
+two-stage card clock and timeouts, sets the OCR mask, handles short and long
+responses, accepts block sizes up to 512 bytes, and transfers data through
+the FIFO in PIO mode. Multi-block requests use open-ended transfers followed
+by an explicit CMD12 stop.
+
+Support both 1-bit and 4-bit SD buses. The bus width comes from the standard
+bus-width property, and esp,gpio-pins takes three entries (CLK, CMD, DAT0)
+or six (CLK, CMD, DAT0-DAT3). The controller's CTYPE register is programmed
+from the negotiated width, and DAT1-DAT3 are routed through the GPIO matrix
+when present.
 
 Wire up the SDMMC controller node and the DevKit-C 1-bit pin group
-(GPIO39 = CLK, GPIO38 = CMD, GPIO40 = D0), and add a DT binding for the
-controller. The companion board config change enables the driver.
+(GPIO39 = CLK, GPIO38 = CMD, GPIO40 = D0), add a DT binding for the
+controller, add a 4-bit example DTS for a board with DAT1-DAT3 wired, and
+enable the driver in the ESP32-S3 defconfig.
 
-Signed-off-by: Dhruv Kotian <92019916+dhruvkotian@users.noreply.github.com>
+Signed-off-by: dhruvkotian <92019916+dhruvkotian@users.noreply.github.com>
 ---
- Documentation/devicetree/bindings/mmc/esp,esp32s3-sdmmc.yaml |  52 +++++
- arch/xtensa/boot/dts/esp32s3-devkit-c1.dts                   |  13 ++
- arch/xtensa/boot/dts/esp32s3.dtsi                            |   5 +
- drivers/mmc/host/Kconfig                                    |   8 +
- drivers/mmc/host/Makefile                                   |   1 +
- drivers/mmc/host/esp32s3_sdmmc.c                             | 657 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
- drivers/mmc/host/esp32s3_sdmmc.h                             | 124 ++++++++++++++
- 7 files changed, 860 insertions(+)
+ .../devicetree/bindings/mmc/esp,esp32s3-sdmmc.yaml |  62 ++
+ arch/xtensa/boot/dts/esp32s3-devkit-c1-4bit.dts    |  29 +
+ arch/xtensa/boot/dts/esp32s3-devkit-c1.dts         |  19 +
+ arch/xtensa/boot/dts/esp32s3.dtsi                  |   5 +
+ drivers/mmc/host/Kconfig                           |   8 +
+ drivers/mmc/host/Makefile                          |   1 +
+ drivers/mmc/host/esp32s3_sdmmc.c                   | 700 +++++++++++++++++++++
+ drivers/mmc/host/esp32s3_sdmmc.h                   | 133 ++++
+ 8 files changed, 957 insertions(+)
 
 diff --git a/Documentation/devicetree/bindings/mmc/esp,esp32s3-sdmmc.yaml b/Documentation/devicetree/bindings/mmc/esp,esp32s3-sdmmc.yaml
 new file mode 100644
-index 000000000..b9d511fc5
+index 000000000..dfaebd9c4
 --- /dev/null
 +++ b/Documentation/devicetree/bindings/mmc/esp,esp32s3-sdmmc.yaml
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,62 @@
 +# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
 +%YAML 1.2
 +---
@@ -47,8 +56,8 @@ index 000000000..b9d511fc5
 +
 +description:
 +  The ESP32-S3 SDHOST controller is a Synopsys DesignWare MSHC variant with
-+  Espressif clocking and GPIO matrix routing. The driver uses a polled, 1-bit
-+  PIO data path.
++  Espressif clocking and GPIO matrix routing. The driver uses a polled PIO
++  data path and supports 1-bit and 4-bit SD buses.
 +
 +allOf:
 +  - $ref: mmc-controller.yaml#
@@ -61,16 +70,18 @@ index 000000000..b9d511fc5
 +    maxItems: 1
 +
 +  pinctrl-0:
-+    description: Pin group for CLK, CMD and DAT0.
++    description: Pin group for CLK, CMD and DAT0, or for CLK, CMD and
++      DAT0-DAT3 on a 4-bit bus.
 +
 +  pinctrl-names:
 +    const: default
 +
 +  esp,gpio-pins:
-+    description: GPIO numbers used for CLK, CMD and DAT0, in that order.
++    description: GPIO numbers used for CLK, CMD, DAT0 and optionally
++      DAT1-DAT3, in that order.
 +    $ref: /schemas/types.yaml#/definitions/uint32-array
 +    minItems: 3
-+    maxItems: 3
++    maxItems: 6
 +
 +required:
 +  - compatible
@@ -85,12 +96,55 @@ index 000000000..b9d511fc5
 +        compatible = "esp,esp32s3-sdmmc";
 +        reg = <0x60028000 0x1000>;
 +        esp,gpio-pins = <39 38 40>;
++        bus-width = <1>;
 +    };
++  - |
++    mmc@60028000 {
++        compatible = "esp,esp32s3-sdmmc";
++        reg = <0x60028000 0x1000>;
++        esp,gpio-pins = <39 38 40 41 42 47>;
++        bus-width = <4>;
++    };
+diff --git a/arch/xtensa/boot/dts/esp32s3-devkit-c1-4bit.dts b/arch/xtensa/boot/dts/esp32s3-devkit-c1-4bit.dts
+new file mode 100644
+index 000000000..69be8c9fa
+--- /dev/null
++++ b/arch/xtensa/boot/dts/esp32s3-devkit-c1-4bit.dts
+@@ -0,0 +1,29 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * ESP32-S3-CAM with the microSD socket rewired for a 4-bit bus.
++ *
++ * The stock board only wires DAT0 to GPIO40.  This example assumes DAT1,
++ * DAT2 and DAT3 have been connected to GPIO41, GPIO42 and GPIO47, with
++ * 10k pull-ups on CMD and DAT0-DAT3.  Build the kernel with
++ * CONFIG_BUILTIN_DTB_NAME="esp32s3-devkit-c1-4bit" to use it.
++ */
++
++#include "esp32s3-devkit-c1.dts"
++
++&iomux {
++	sdmmc_4bit_pins: sdmmc_4bit_pins {
++		pinctrl-single,pins = <
++			PIN(38) FUN0_20MA_IE_WPU			/* CMD */
++			PIN(39) FUN0_20MA				/* CLK */
++			PIN(40) FUN0_20MA_IE_WPU			/* D0 */
++			PIN(41) FUN0_20MA_IE_WPU			/* D1 */
++			PIN(42) FUN0_20MA_IE_WPU			/* D2 */
++			PIN(47) FUN0_20MA_IE_WPU>;			/* D3 */
++	};
++};
++
++&sdmmc {
++	pinctrl-0 = <&sdmmc_4bit_pins>;
++	esp,gpio-pins = <39 38 40 41 42 47>; /* CLK, CMD, D0, D1, D2, D3 */
++	bus-width = <4>;
++};
 diff --git a/arch/xtensa/boot/dts/esp32s3-devkit-c1.dts b/arch/xtensa/boot/dts/esp32s3-devkit-c1.dts
-index d83dd32ad..d6556843d 100644
+index d83dd32ad..a0a355930 100644
 --- a/arch/xtensa/boot/dts/esp32s3-devkit-c1.dts
 +++ b/arch/xtensa/boot/dts/esp32s3-devkit-c1.dts
-@@ -39,6 +39,12 @@
+@@ -39,6 +39,17 @@ PIN(11) (FUN_SEL(4) | FUN_DRV_40MA)	/* MOSI */
  			PIN(12) (FUN_SEL(4) | FUN_DRV_40MA)	/* SCK */
  			PIN(13) (FUN_SEL(4) | FUN0_20MA_IE_WPU)>;/* MISO */
  	};
@@ -100,10 +154,15 @@ index d83dd32ad..d6556843d 100644
 +			PIN(39) FUN0_20MA				/* CLK */
 +			PIN(40) FUN0_20MA_IE_WPU>;			/* D0 */
 +	};
++	/*
++	 * The SD socket on this board only wires DAT0.  A 4-bit bus needs
++	 * DAT1-DAT3 connected to free GPIOs, for example 41, 42 and 47, plus
++	 * the matching pinctrl entries.  See esp32s3-devkit-c1-4bit.dts.
++	 */
  	uart0_pins: uart0_pins {
  		pinctrl-single,pins = <
  			PIN(43) FUN0_20MA			/* U0TXD */
-@@ -81,3 +87,10 @@
+@@ -81,3 +92,11 @@ wifi@1 {
  &intc {
  	reg = <0x600c2800 0x800>;
  };
@@ -112,13 +171,14 @@ index d83dd32ad..d6556843d 100644
 +	pinctrl-0 = <&sdmmc_pins>;
 +	pinctrl-names = "default";
 +	esp,gpio-pins = <39 38 40>; /* CLK, CMD, D0 */
++	bus-width = <1>;
 +	status = "okay";
 +};
 diff --git a/arch/xtensa/boot/dts/esp32s3.dtsi b/arch/xtensa/boot/dts/esp32s3.dtsi
 index 045e9f717..4d564eaff 100644
 --- a/arch/xtensa/boot/dts/esp32s3.dtsi
 +++ b/arch/xtensa/boot/dts/esp32s3.dtsi
-@@ -123,6 +123,11 @@
+@@ -123,6 +123,11 @@ gpio0: gpio@60004000 {
  			#interrupt-cells = <2>;
  			status = "disabled";
  		};
@@ -157,20 +217,23 @@ index ee412e6b8..cd6888555 100644
  # Makefile for MMC/SD host controller drivers
 diff --git a/drivers/mmc/host/esp32s3_sdmmc.c b/drivers/mmc/host/esp32s3_sdmmc.c
 new file mode 100644
-index 000000000..2862c15d0
+index 000000000..66b59f236
 --- /dev/null
 +++ b/drivers/mmc/host/esp32s3_sdmmc.c
-@@ -0,0 +1,657 @@
+@@ -0,0 +1,700 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +/*
 + * ESP32-S3 SDHOST (Synopsys DesignWare MSHC) MMC host driver.
 + *
 + * The controller is polled and uses PIO: ESP32-S3 has no IOMUX function for
-+ * the SDMMC pins, so CLK/CMD/D0 are routed through the GPIO matrix.
++ * the SDMMC pins, so CLK/CMD/DAT0 and optionally DAT1-DAT3 are routed through
++ * the GPIO matrix.
 + *
-+ * Only a 1-bit bus is supported.  Requests are handled as PIO transfers of at
-+ * most one page, using the controller's open-ended multi-block mode and an
-+ * explicit CMD12 stop, like the generic dw_mmc driver.
++ * Both 1-bit and 4-bit buses are supported.  The bus width is selected by the
++ * standard "bus-width" property and the pin list must contain the matching
++ * number of GPIOs.  Requests are handled as PIO transfers of at most one page,
++ * using the controller's open-ended multi-block mode and an explicit CMD12
++ * stop, like the generic dw_mmc driver.
 + */
 +
 +#include <linux/bitfield.h>
@@ -224,7 +287,9 @@ index 000000000..2862c15d0
 +	void __iomem *syscon;
 +	struct mmc_host *mmc;
 +	unsigned int clock;
-+	unsigned int pins[3];
++	unsigned int bus_width;
++	unsigned int nr_pins;
++	unsigned int pins[6];
 +	unsigned int fifo_depth;
 +};
 +
@@ -258,7 +323,7 @@ index 000000000..2862c15d0
 +{
 +	unsigned int i;
 +
-+	for (i = 0; i < ARRAY_SIZE(h->pins); i++)
++	for (i = 0; i < h->nr_pins; i++)
 +		writel((ESP32S3_GPIO_FUNC_GPIO << 12) | ESP32S3_GPIO_IE |
 +		       ESP32S3_GPIO_WPU | ESP32S3_GPIO_DRV_20MA,
 +		       h->iomux + h->pins[i] * 4);
@@ -268,6 +333,21 @@ index 000000000..2862c15d0
 +	esp32s3_gpio_matrix_in(h, h->pins[1], SDMMC_GPIO_CMD_IN);
 +	esp32s3_gpio_matrix_out(h, h->pins[2], SDMMC_GPIO_DATA0_OUT);
 +	esp32s3_gpio_matrix_in(h, h->pins[2], SDMMC_GPIO_DATA0_IN);
++
++	if (h->bus_width == 4 && h->nr_pins == 6) {
++		esp32s3_gpio_matrix_out(h, h->pins[3], SDMMC_GPIO_DATA1_OUT);
++		esp32s3_gpio_matrix_in(h, h->pins[3], SDMMC_GPIO_DATA1_IN);
++		esp32s3_gpio_matrix_out(h, h->pins[4], SDMMC_GPIO_DATA2_OUT);
++		esp32s3_gpio_matrix_in(h, h->pins[4], SDMMC_GPIO_DATA2_IN);
++		esp32s3_gpio_matrix_out(h, h->pins[5], SDMMC_GPIO_DATA3_OUT);
++		esp32s3_gpio_matrix_in(h, h->pins[5], SDMMC_GPIO_DATA3_IN);
++	}
++}
++
++static void esp32s3_set_bus_width(struct esp32s3_sdmmc_host *h)
++{
++	sd_write(h, ESP32S3_SDMMC_CTYPE,
++		 h->bus_width == 4 ? SDMMC_CTYPE_4BIT : 0);
 +}
 +
 +static int esp32s3_fifo_reset(struct esp32s3_sdmmc_host *h)
@@ -611,7 +691,7 @@ index 000000000..2862c15d0
 +
 +	sd_write(h, ESP32S3_SDMMC_BLKSIZ, data->blksz);
 +	sd_write(h, ESP32S3_SDMMC_BYTCNT, len);
-+	sd_write(h, ESP32S3_SDMMC_CTYPE, 0);	/* 1-bit bus */
++	esp32s3_set_bus_width(h);
 +
 +	if (write)
 +		esp32s3_pio_prefill(h, buf, len, &pos);
@@ -719,8 +799,11 @@ index 000000000..2862c15d0
 +				 ios->clock, ret);
 +	}
 +
-+	/* Only a 1-bit bus is supported. */
-+	sd_write(h, ESP32S3_SDMMC_CTYPE, 0);
++	if (ios->bus_width == MMC_BUS_WIDTH_4 && h->nr_pins == 6)
++		h->bus_width = 4;
++	else
++		h->bus_width = 1;
++	esp32s3_set_bus_width(h);
 +}
 +
 +static int esp32s3_get_cd(struct mmc_host *mmc)
@@ -736,14 +819,20 @@ index 000000000..2862c15d0
 +
 +static int esp32s3_sdmmc_probe(struct platform_device *pdev)
 +{
++	struct device_node *np = pdev->dev.of_node;
 +	struct esp32s3_sdmmc_host *h;
 +	struct mmc_host *mmc;
-+	u32 pins[3];
++	u32 pins[6];
++	u32 bus_width;
++	int nr_pins;
 +	int ret;
 +
-+	if (of_property_read_u32_array(pdev->dev.of_node,
-+				       "esp,gpio-pins", pins,
-+				       ARRAY_SIZE(pins)))
++	nr_pins = of_property_count_u32_elems(np, "esp,gpio-pins");
++	if (nr_pins != 3 && nr_pins != 6)
++		return dev_err_probe(&pdev->dev, -EINVAL,
++				     "esp,gpio-pins must have 3 or 6 entries\n");
++
++	if (of_property_read_u32_array(np, "esp,gpio-pins", pins, nr_pins))
 +		return dev_err_probe(&pdev->dev, -EINVAL,
 +				     "missing esp,gpio-pins\n");
 +
@@ -753,7 +842,19 @@ index 000000000..2862c15d0
 +
 +	h = mmc_priv(mmc);
 +	h->mmc = mmc;
-+	memcpy(h->pins, pins, sizeof(pins));
++	h->nr_pins = nr_pins;
++	h->bus_width = nr_pins == 6 ? 4 : 1;
++	memcpy(h->pins, pins, nr_pins * sizeof(pins[0]));
++
++	if (!of_property_read_u32(np, "bus-width", &bus_width)) {
++		if (bus_width != 1 && bus_width != 4)
++			return dev_err_probe(&pdev->dev, -EINVAL,
++					     "bus-width must be 1 or 4\n");
++		if (bus_width == 4 && nr_pins != 6)
++			return dev_err_probe(&pdev->dev, -EINVAL,
++					     "bus-width 4 requires 6 GPIOs\n");
++		h->bus_width = bus_width;
++	}
 +
 +	h->base = devm_platform_ioremap_resource(pdev, 0);
 +	if (IS_ERR(h->base))
@@ -776,6 +877,8 @@ index 000000000..2862c15d0
 +	mmc->ocr_avail = MMC_VDD_32_33 | MMC_VDD_33_34;
 +	mmc->f_min = ESP32S3_INIT_CLK_HZ;
 +	mmc->f_max = ESP32S3_MAX_CLK_HZ;
++	if (h->bus_width == 4)
++		mmc->caps |= MMC_CAP_4_BIT_DATA;
 +	mmc->max_segs = 1;
 +	mmc->max_seg_size = PAGE_SIZE;
 +	mmc->max_req_size = PAGE_SIZE;
@@ -790,8 +893,8 @@ index 000000000..2862c15d0
 +				     "failed to register MMC host\n");
 +
 +	dev_info(&pdev->dev,
-+		 "ESP32-S3 SDHOST registered (1-bit, polled PIO, FIFO %u B)\n",
-+		 h->fifo_depth);
++		 "ESP32-S3 SDHOST registered (%u-bit, polled PIO, FIFO %u B)\n",
++		 h->bus_width, h->fifo_depth);
 +	return 0;
 +}
 +
@@ -820,10 +923,10 @@ index 000000000..2862c15d0
 +MODULE_LICENSE("GPL");
 diff --git a/drivers/mmc/host/esp32s3_sdmmc.h b/drivers/mmc/host/esp32s3_sdmmc.h
 new file mode 100644
-index 000000000..e694d4a70
+index 000000000..303d80f70
 --- /dev/null
 +++ b/drivers/mmc/host/esp32s3_sdmmc.h
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,133 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * Register definitions for the ESP32-S3 SDHOST controller.
@@ -867,6 +970,9 @@ index 000000000..e694d4a70
 +#define SDMMC_CTRL_DMARESET		BIT(2)
 +#define SDMMC_CTRL_INT_ENABLE		BIT(4)
 +#define SDMMC_CTRL_DMA_ENABLE		BIT(5)
++
++/* CTYPE: one bit per card, bit 0 is card 0. */
++#define SDMMC_CTYPE_4BIT		BIT(0)
 +
 +/* CLKENA */
 +#define SDMMC_CLKENA_ENABLE		BIT(0)
@@ -940,6 +1046,12 @@ index 000000000..e694d4a70
 +#define SDMMC_GPIO_CMD_OUT		178
 +#define SDMMC_GPIO_DATA0_IN		180
 +#define SDMMC_GPIO_DATA0_OUT		180
++#define SDMMC_GPIO_DATA1_IN		181
++#define SDMMC_GPIO_DATA1_OUT		181
++#define SDMMC_GPIO_DATA2_IN		182
++#define SDMMC_GPIO_DATA2_OUT		182
++#define SDMMC_GPIO_DATA3_IN		183
++#define SDMMC_GPIO_DATA3_OUT		183
 +
 +/* SYSTEM peripheral clock/reset gates. */
 +#define SDMMC_SYSTEM_BASE		0x600c0000
